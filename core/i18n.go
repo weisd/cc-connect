@@ -197,6 +197,7 @@ const MsgImageDeliveryIncomplete MsgKey = "image_delivery_incomplete"
 const (
 	MsgStarting                    MsgKey = "starting"
 	MsgThinking                    MsgKey = "thinking"
+	MsgProgress                    MsgKey = "progress"
 	MsgTool                        MsgKey = "tool"
 	MsgToolResult                  MsgKey = "tool_result"
 	MsgToolResultFmtStatus         MsgKey = "tool_result_fmt_status"
@@ -1061,6 +1062,13 @@ var messages = map[MsgKey]map[Language]string{
 	MsgThinking: {
 		LangEnglish: "💭 %s",
 		LangChinese: "💭 %s",
+	},
+	MsgProgress: {
+		LangEnglish:            "🔎 Progress: %s",
+		LangChinese:            "🔎 进度：%s",
+		LangTraditionalChinese: "🔎 進度：%s",
+		LangJapanese:           "🔎 進捗: %s",
+		LangSpanish:            "🔎 Progreso: %s",
 	},
 	MsgTool: {
 		LangEnglish:            "🔧 **Tool #%d: %s**\n---\n%s",

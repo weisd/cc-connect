@@ -530,6 +530,36 @@ func TestAppServerSession_SendSteersActiveTurn(t *testing.T) {
 	}
 }
 
+func TestAppServerSession_ClassifiesThinkingSources(t *testing.T) {
+	s := &appServerSession{events: make(chan core.Event, 4)}
+
+	s.handleItemCompleted(map[string]any{
+		"type":    "reasoning",
+		"summary": []any{"checking implementation"},
+	})
+	reasoning := <-s.events
+	if reasoning.Type != core.EventThinking || reasoning.ThinkingKind != core.ThinkingKindReasoning {
+		t.Fatalf("reasoning event = %#v, want reasoning thinking kind", reasoning)
+	}
+
+	s.handleItemCompleted(map[string]any{
+		"type": "agentMessage",
+		"text": "I will inspect the change first.",
+	})
+	s.handleItemStarted(map[string]any{
+		"type":    "commandExecution",
+		"command": "git status --short",
+	})
+	commentary := <-s.events
+	if commentary.Type != core.EventThinking || commentary.ThinkingKind != core.ThinkingKindCommentary || commentary.Content != "I will inspect the change first." {
+		t.Fatalf("commentary event = %#v, want classified progress commentary", commentary)
+	}
+	toolUse := <-s.events
+	if toolUse.Type != core.EventToolUse {
+		t.Fatalf("next event = %#v, want tool use", toolUse)
+	}
+}
+
 func TestAppServerSession_SendStartsIdleTurn(t *testing.T) {
 	s, stdin := newSendTestSession(t, "", "stale message")
 	request, err := sendAndRespond(t, s, stdin, "start new work", map[string]any{"turn": map[string]any{"id": "turn-2"}})

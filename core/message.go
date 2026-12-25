@@ -451,6 +451,9 @@ type Message struct {
 	// SessionKey instead of the active one (set by the web chat when the user
 	// picked another session). The active session is left unchanged.
 	TargetSessionID string
+	// ThinkingMessages overrides the project-level thinking display for this
+	// message's session. Nil means inherit [projects.display].thinking_messages.
+	ThinkingMessages *bool
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,
@@ -494,6 +497,16 @@ type Message struct {
 
 // EventType distinguishes different kinds of agent output.
 type EventType string
+
+// ThinkingKind identifies why an EventThinking was emitted. Filters can use
+// this to distinguish model reasoning from user-facing progress commentary.
+type ThinkingKind string
+
+const (
+	ThinkingKindReasoning  ThinkingKind = "reasoning"
+	ThinkingKindCommentary ThinkingKind = "commentary"
+	ThinkingKindClaude     ThinkingKind = "claude_thinking"
+)
 
 const (
 	EventCardPreview       EventType = "card_preview"       // transient answer snapshot, never part of history
@@ -570,6 +583,7 @@ type Event struct {
 	Content                  string
 	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
 	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
+	ThinkingKind             ThinkingKind   // populated for EventThinking when the agent can classify it
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string         // human-readable summary of tool input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)

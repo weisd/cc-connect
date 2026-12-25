@@ -793,7 +793,7 @@ func (cs *codexSession) flushPendingAsThinking() {
 		if cs.ctx.Err() != nil {
 			return
 		}
-		evt := core.Event{Type: core.EventThinking, Content: text}
+		evt := core.Event{Type: core.EventThinking, ThinkingKind: core.ThinkingKindCommentary, Content: text}
 		select {
 		case cs.events <- evt:
 		case <-cs.ctx.Done():
@@ -882,7 +882,7 @@ func (cs *codexSession) handleItemCompleted(raw map[string]any) {
 	case "reasoning":
 		text := extractItemText(item, "summary", "summary_text")
 		if text != "" {
-			evt := core.Event{Type: core.EventThinking, Content: text}
+			evt := core.Event{Type: core.EventThinking, ThinkingKind: core.ThinkingKindReasoning, Content: text}
 			select {
 			case cs.events <- evt:
 			case <-cs.ctx.Done():

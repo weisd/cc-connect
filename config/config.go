@@ -258,17 +258,19 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
-	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
-	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
-	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
-	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
-	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
-	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
-	Narration            *string `toml:"narration"`              // "message" (default) or "progress"
-	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
-	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
-	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
-	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
+	Mode                 *string  `toml:"mode"`                       // "full" (default), "compact", or "quiet"
+	CardMode             *string  `toml:"card_mode"`                  // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	ThinkingMessages     *bool    `toml:"thinking_messages"`          // whether thinking messages are shown; default true
+	ThinkingMaxLen       *int     `toml:"thinking_max_len"`           // max chars for thinking messages; 0 = no truncation; default 300
+	ThinkingSources      []string `toml:"thinking_sources,omitempty"` // allowlist of thinking kinds; unset = all
+	ThinkingMaxMessages  *int     `toml:"thinking_max_messages"`      // max thinking messages per turn; 0 = unlimited
+	ToolMaxLen           *int     `toml:"tool_max_len"`               // max chars for tool use messages; 0 = no truncation; default 500
+	ToolMessages         *bool    `toml:"tool_messages"`              // whether tool progress messages are shown; default true
+	Narration            *string  `toml:"narration"`                  // "message" (default) or "progress"
+	HistoryMaxLen        *int     `toml:"history_max_len"`            // max chars per /history entry; 0 = no truncation; default 1000
+	ShowContextIndicator *bool    `toml:"show_context_indicator"`     // whether [ctx: ~N%] suffix is shown; default true
+	ReplyFooter          *bool    `toml:"reply_footer"`               // whether Codex-like footer is shown; default true
+	HideAgentFooter      *bool    `toml:"hide_agent_footer"`          // strip agent-emitted model/token footer lines; default false
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -664,9 +666,11 @@ type ProjectConfig struct {
 	//   [projects.display]
 	//   thinking_messages = false
 	//   tool_messages = false
-	Display    *DisplayConfig  `toml:"display,omitempty"`
-	Observe    *ObserveConfig  `toml:"observe,omitempty"`
-	References ReferenceConfig `toml:"references,omitempty"`
+	Display *DisplayConfig `toml:"display,omitempty"`
+	// InstantReply overrides the global [instant_reply] block for this project.
+	InstantReply *InstantReplyConfig `toml:"instant_reply,omitempty"`
+	Observe      *ObserveConfig      `toml:"observe,omitempty"`
+	References   ReferenceConfig     `toml:"references,omitempty"`
 	// FilterExternalSessions is retained for config compatibility. Session commands
 	// always require uniquely tracked conversation ownership, independent of this
 	// legacy setting. Unknown CLI sessions are never implicitly claimed.
@@ -679,6 +683,15 @@ type ProjectConfig struct {
 	// Empty or "queue" preserves FIFO queuing; "steer" uses native steering
 	// when the agent supports it, falling back to the queue otherwise.
 	BusyMessageMode string `toml:"busy_message_mode,omitempty"`
+}
+
+// EffectiveInstantReply resolves a project-level instant reply override on top
+// of the global [instant_reply] setting.
+func EffectiveInstantReply(cfg *Config, proj *ProjectConfig) InstantReplyConfig {
+	if proj != nil && proj.InstantReply != nil {
+		return *proj.InstantReply
+	}
+	return cfg.InstantReply
 }
 
 type AgentConfig struct {
@@ -1118,6 +1131,41 @@ func EffectiveDisplay(cfg *Config, proj *ProjectConfig) (mode string, thinkingMe
 	)
 
 	return
+}
+
+// EffectiveThinkingSources resolves the per-project thinking-kind allowlist.
+// An unset or empty list means all thinking kinds are allowed.
+func EffectiveThinkingSources(cfg *Config, proj *ProjectConfig) []string {
+	sources := cfg.Display.ThinkingSources
+	if proj != nil && proj.Display != nil && proj.Display.ThinkingSources != nil {
+		sources = proj.Display.ThinkingSources
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(sources))
+	seen := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		source = strings.ToLower(strings.TrimSpace(source))
+		if source == "" || seen[source] {
+			continue
+		}
+		seen[source] = true
+		out = append(out, source)
+	}
+	return out
+}
+
+// EffectiveThinkingMaxMessages resolves the per-turn thinking-message cap.
+// Zero means unlimited.
+func EffectiveThinkingMaxMessages(cfg *Config, proj *ProjectConfig) int {
+	if proj != nil && proj.Display != nil && proj.Display.ThinkingMaxMessages != nil {
+		return max(0, *proj.Display.ThinkingMaxMessages)
+	}
+	if cfg.Display.ThinkingMaxMessages != nil {
+		return max(0, *cfg.Display.ThinkingMaxMessages)
+	}
+	return 0
 }
 
 // EffectiveHistoryMaxLen returns the per-entry /history truncation length.

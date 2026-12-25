@@ -372,15 +372,17 @@ var RestartCh = make(chan RestartRequest, 1)
 // DisplayCfg controls how intermediate messages are surfaced.
 // A value of -1 means "use default", 0 means "no truncation".
 type DisplayCfg struct {
-	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
-	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
-	ThinkingMessages bool
-	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
-	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
-	ToolMessages     bool
-	HistoryMaxLen    *int   // max runes for /history entries; nil = default, 0 = no truncation
-	HideAgentFooter  bool   // strip model/token footer lines emitted as agent text
-	Narration        string // "message" (default) or "progress"; see narrationInProgress
+	Mode                string // "full" (default), "compact", or "quiet" — thinking/tool visibility
+	CardMode            string // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	ThinkingMessages    bool
+	ThinkingMaxLen      int             // max runes for thinking preview; 0 = no truncation
+	ThinkingSources     map[string]bool // optional thinking-kind allowlist; nil/empty = all
+	ThinkingMaxMessages int             // max thinking messages per turn; 0 = unlimited
+	ToolMaxLen          int             // max runes for tool use preview; 0 = no truncation
+	ToolMessages        bool
+	HistoryMaxLen       *int   // max runes for /history entries; nil = default, 0 = no truncation
+	HideAgentFooter     bool   // strip model/token footer lines emitted as agent text
+	Narration           string // "message" (default) or "progress"; see narrationInProgress
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -672,6 +674,7 @@ type queuedMessage struct {
 	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
 	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 	sentAtMs                int64  // display-only send time for the sender header; see Message.SentAtMs
+	thinkingMessages        *bool  // optional per-message override for thinking output
 }
 
 // typingStopHandle makes a platform typing indicator's stop function
@@ -747,16 +750,17 @@ type interactiveState struct {
 	// terminal EventResult pair for the same turn. stoppedByUser makes
 	// /bg stop authoritative: the cancelled turn must not deliver again or
 	// overwrite the persisted Stopped status.
-	completionDelivered    bool
-	stoppedByUser          bool
-	typingStop             *typingStopHandle // nil when no indicator is running
-	sideText               string
-	silentEmpty            bool // suppress fallback reply for an empty synthetic turn
-	deleteMode             *deleteModeState
-	modelSwitch            *modelSwitchState
-	pendingProviderAdd     *pendingProviderAddState
-	lastAutoCompressAt     time.Time
-	lastAutoCompressTokens int
+	completionDelivered      bool
+	stoppedByUser            bool
+	typingStop               *typingStopHandle // nil when no indicator is running
+	sideText                 string
+	silentEmpty              bool  // suppress fallback reply for an empty synthetic turn
+	thinkingMessagesOverride *bool // per-message override for thinking output; nil inherits engine display
+	deleteMode               *deleteModeState
+	modelSwitch              *modelSwitchState
+	pendingProviderAdd       *pendingProviderAddState
+	lastAutoCompressAt       time.Time
+	lastAutoCompressTokens   int
 
 	// sessionModel is the per-session model override the live agent session
 	// was started with (model_scope = "session"); empty means the agent
@@ -4730,7 +4734,8 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs, SentAtMs: first.sentAtMs, committedVoiceReceipt: first.committedVoiceReceipt}
+			UserMessageTimeMs: first.userMessageTimeMs, SentAtMs: first.sentAtMs,
+			ThinkingMessages: first.thinkingMessages, committedVoiceReceipt: first.committedVoiceReceipt}
 		msg.committedInboundReceipt = first.committedInboundReceipt
 		// The queue belongs to a lane, which may differ from the platform chat
 		// key after /bg. Keep the base key for CC_SESSION_KEY and platform
@@ -5679,6 +5684,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
 	state.goalContinuations = 0
 	state.deliveryLabel = msg.DeliveryLabel
+	state.thinkingMessagesOverride = msg.ThinkingMessages
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
@@ -7750,10 +7756,28 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 	return fmt.Sprintf(e.i18n.T(MsgError), errMsg), "agent_error"
 }
 
+func resolveThinkingMessages(projectDefault bool, messageOverride *bool) bool {
+	if messageOverride != nil {
+		return *messageOverride
+	}
+	return projectDefault
+}
+
+func (e *Engine) shouldShowThinking(enabled bool, kind ThinkingKind, shown int) bool {
+	if !enabled {
+		return false
+	}
+	if len(e.display.ThinkingSources) > 0 && !e.display.ThinkingSources[string(kind)] {
+		return false
+	}
+	return e.display.ThinkingMaxMessages <= 0 || shown < e.display.ThinkingMaxMessages
+}
+
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
+	thinkingMessages := resolveThinkingMessages(e.display.ThinkingMessages, state.thinkingMessagesOverride)
 	state.mu.Unlock()
 	if msgID != "" {
 		state.mu.Lock()
@@ -7767,6 +7791,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var pendingSilentSegment string // hold a possible final marker until the next event
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
+	thinkingShown := 0
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
@@ -8199,16 +8224,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if state.backgroundState() || isEllipsisOnly(event.Content) {
 				break
 			}
+			showThinking := e.shouldShowThinking(thinkingMessages, event.ThinkingKind, thinkingShown)
+			if showThinking {
+				thinkingShown++
+			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
-				if !e.display.ThinkingMessages {
+				if !showThinking {
 					silentBoundary = len(textParts)
 					break
 				}
 				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
+					stepName := "Thinking"
+					if event.ThinkingKind == ThinkingKindCommentary {
+						stepName = "Progress"
+					}
 					toolSteps = append(toolSteps, ToolStep{
 						Kind:    ToolStepKindThinking,
-						Name:    "Thinking",
+						Name:    stepName,
 						Summary: thinking,
 						Done:    true,
 					})
@@ -8234,7 +8267,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
+			if !showThinking && len(textParts) > segmentStart {
 				silentBoundary = len(textParts)
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
@@ -8252,7 +8285,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				silentHold = false
 			}
-			if e.display.ThinkingMessages && event.Content != "" {
+			if showThinking && event.Content != "" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
@@ -8277,7 +8310,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					sp.detachPreview() // keep frozen preview visible as permanent message
 				}
 				preview := truncateIf(event.Content, e.display.ThinkingMaxLen)
-				thinkingMsg := fmt.Sprintf(e.i18n.T(MsgThinking), preview)
+				msgKey := MsgThinking
+				if event.ThinkingKind == ThinkingKindCommentary {
+					msgKey = MsgProgress
+				}
+				thinkingMsg := fmt.Sprintf(e.i18n.T(msgKey), preview)
 				if !cp.AppendEvent(ProgressEntryThinking, preview, "", thinkingMsg) {
 					if progressStyleForTarget(p, replyCtx) == progressStyleLegacy {
 						sendWorkspace(p, replyCtx, thinkingMsg)
@@ -9570,6 +9607,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.currentTaskSessionKey = queued.msgSessionKey
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
+				state.thinkingMessagesOverride = queued.thinkingMessages
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 				state.currentQuestion = truncateLaneQuestion(queued.content)
 				state.completionDelivered = false
@@ -10111,6 +10149,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.currentTaskSessionKey = queued.msgSessionKey
 		state.fromVoice = queued.fromVoice
 		state.silentEmpty = queued.silentEmpty
+		state.thinkingMessagesOverride = queued.thinkingMessages
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
 		if !session.ownsBusyLock(lockGen) {
@@ -15810,15 +15849,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return

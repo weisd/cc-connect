@@ -1189,7 +1189,7 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 			}
 		case "thinking":
 			if thinking, ok := item["thinking"].(string); ok && thinking != "" {
-				evt := core.Event{Type: core.EventThinking, Content: thinking}
+				evt := core.Event{Type: core.EventThinking, ThinkingKind: core.ThinkingKindClaude, Content: thinking}
 				select {
 				case cs.events <- evt:
 				case <-cs.ctx.Done():

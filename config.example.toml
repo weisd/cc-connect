@@ -147,6 +147,10 @@ level = "info" # debug, info, warn, error
 #                           # 可能变成 NO_REPLY 的文字（如 "NO"）不写进卡片。被中止的回合保持静默。
 # thinking_messages = true  # Show/hide thinking messages (default: true) / 是否显示思考消息（默认 true）
 # thinking_max_len = 300    # Max chars for thinking messages (default: 300) / 思考消息最大字符数（默认 300）
+# thinking_sources = ["commentary", "reasoning"]  # Allowed thinking kinds; unset/empty = all
+#                                               # Codex: reasoning = model reasoning, commentary = user-facing progress
+#                                               # Claude Code kind is "claude_thinking"
+# thinking_max_messages = 2 # Max thinking/progress messages per turn (0 = unlimited) / 每回合最多显示条数（0 不限）
 # tool_max_len = 500        # Max chars for tool use messages (default: 500) / 工具调用消息最大字符数（默认 500）
 # history_max_len = 1000    # Max chars per /history entry (default: 1000; 0 = no truncation) / 每条历史记录最大字符数（默认 1000；0 表示不截断）
 # tool_messages = true      # Show/hide tool progress messages (default: true) / 是否显示工具进度消息（默认 true）

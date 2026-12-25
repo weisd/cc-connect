@@ -616,16 +616,23 @@ func main() {
 		{
 			mode, tm, tool, tmlen, toollen, _, _, hideAgentFooter := config.EffectiveDisplay(cfg, &proj)
 			historyMaxLen := config.EffectiveHistoryMaxLen(cfg, &proj)
+			thinkingSources := config.EffectiveThinkingSources(cfg, &proj)
+			thinkingSourceSet := make(map[string]bool, len(thinkingSources))
+			for _, source := range thinkingSources {
+				thinkingSourceSet[source] = true
+			}
 			engine.SetDisplayConfig(core.DisplayCfg{
-				Mode:             mode,
-				CardMode:         config.EffectiveCardMode(cfg, &proj),
-				ThinkingMessages: tm,
-				ThinkingMaxLen:   tmlen,
-				ToolMaxLen:       toollen,
-				ToolMessages:     tool,
-				HistoryMaxLen:    &historyMaxLen,
-				HideAgentFooter:  hideAgentFooter,
-				Narration:        config.EffectiveNarration(cfg, &proj),
+				Mode:                mode,
+				CardMode:            config.EffectiveCardMode(cfg, &proj),
+				ThinkingMessages:    tm,
+				ThinkingMaxLen:      tmlen,
+				ThinkingSources:     thinkingSourceSet,
+				ThinkingMaxMessages: config.EffectiveThinkingMaxMessages(cfg, &proj),
+				ToolMaxLen:          toollen,
+				ToolMessages:        tool,
+				HistoryMaxLen:       &historyMaxLen,
+				HideAgentFooter:     hideAgentFooter,
+				Narration:           config.EffectiveNarration(cfg, &proj),
 			})
 		}
 
@@ -687,10 +694,11 @@ func main() {
 		}
 
 		// Wire instant reply
-		if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {
+		instantReply := config.EffectiveInstantReply(cfg, &proj)
+		if instantReply.Enabled != nil && *instantReply.Enabled {
 			engine.SetInstantReply(core.InstantReplyCfg{
 				Enabled: true,
-				Content: cfg.InstantReply.Content,
+				Content: instantReply.Content,
 			})
 		}
 
@@ -1956,16 +1964,23 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload display config (includes legacy quiet → display mapping)
 	mode, tm, tool, tmlen, toollen, showCtx, showFooter, hideAgentFooter := config.EffectiveDisplay(cfg, proj)
 	historyMaxLen := config.EffectiveHistoryMaxLen(cfg, proj)
+	thinkingSources := config.EffectiveThinkingSources(cfg, proj)
+	thinkingSourceSet := make(map[string]bool, len(thinkingSources))
+	for _, source := range thinkingSources {
+		thinkingSourceSet[source] = true
+	}
 	engine.SetDisplayConfig(core.DisplayCfg{
-		Mode:             mode,
-		CardMode:         config.EffectiveCardMode(cfg, proj),
-		ThinkingMessages: tm,
-		ThinkingMaxLen:   tmlen,
-		ToolMaxLen:       toollen,
-		ToolMessages:     tool,
-		HistoryMaxLen:    &historyMaxLen,
-		HideAgentFooter:  hideAgentFooter,
-		Narration:        config.EffectiveNarration(cfg, proj),
+		Mode:                mode,
+		CardMode:            config.EffectiveCardMode(cfg, proj),
+		ThinkingMessages:    tm,
+		ThinkingMaxLen:      tmlen,
+		ThinkingSources:     thinkingSourceSet,
+		ThinkingMaxMessages: config.EffectiveThinkingMaxMessages(cfg, proj),
+		ToolMaxLen:          toollen,
+		ToolMessages:        tool,
+		HistoryMaxLen:       &historyMaxLen,
+		HideAgentFooter:     hideAgentFooter,
+		Narration:           config.EffectiveNarration(cfg, proj),
 	})
 	result.DisplayUpdated = true
 
@@ -2007,10 +2022,11 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 	// Reload instant reply
-	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {
+	instantReply := config.EffectiveInstantReply(cfg, proj)
+	if instantReply.Enabled != nil && *instantReply.Enabled {
 		engine.SetInstantReply(core.InstantReplyCfg{
 			Enabled: true,
-			Content: cfg.InstantReply.Content,
+			Content: instantReply.Content,
 		})
 	} else {
 		engine.SetInstantReply(core.InstantReplyCfg{})

@@ -1584,7 +1584,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 	case "reasoning":
 		text := appServerReasoningText(item)
 		if text != "" {
-			s.emit(core.Event{Type: core.EventThinking, Content: text})
+			s.emit(core.Event{Type: core.EventThinking, ThinkingKind: core.ThinkingKindReasoning, Content: text})
 		}
 
 	case "agentMessage":
@@ -1922,7 +1922,7 @@ func (s *appServerSession) flushPendingAsThinking() {
 
 	for _, text := range msgs {
 		if strings.TrimSpace(text) != "" {
-			s.emit(core.Event{Type: core.EventThinking, Content: text})
+			s.emit(core.Event{Type: core.EventThinking, ThinkingKind: core.ThinkingKindCommentary, Content: text})
 		}
 	}
 }

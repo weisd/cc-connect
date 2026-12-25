@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -32,7 +33,14 @@ var errNotConnected = errors.New("qq: not connected")
 type Platform struct {
 	wsURL                 string // e.g. "ws://127.0.0.1:3001"
 	token                 string // optional access_token
+	instanceID            string // session namespace; defaults to "qq"
 	allowFrom             string // comma-separated user IDs or "*"
+	privateAllowFrom      string // private-chat sender IDs; empty falls back to allow_from
+	groupAllowFrom        string // comma-separated group IDs or "*"; empty allows all groups
+	groupUserAllowFrom    string // per-group sender rules: "groupID=user1,user2;groupID2=*"
+	groupRequireMention   string // comma-separated group IDs that always require a bot mention
+	groupNoMention        string // comma-separated group IDs that never require a bot mention
+	groupThinkingMessages string // comma-separated group IDs that display agent thinking
 	requireMention        bool   // group chats: only react when the bot is @-mentioned (default true)
 	shareSessionInChannel bool
 	handler               core.MessageHandler
@@ -55,7 +63,21 @@ func New(opts map[string]any) (core.Platform, error) {
 		wsURL = "ws://127.0.0.1:3001"
 	}
 	token, _ := opts["token"].(string)
+	instanceID, _ := opts["instance_id"].(string)
+	instanceID = strings.TrimSpace(instanceID)
+	if instanceID == "" {
+		instanceID = "qq"
+	}
+	if strings.ContainsAny(instanceID, ": \t\r\n") {
+		return nil, fmt.Errorf("qq: instance_id must not contain ':' or whitespace")
+	}
 	allowFrom, _ := opts["allow_from"].(string)
+	privateAllowFrom, _ := opts["private_allow_from"].(string)
+	groupAllowFrom, _ := opts["group_allow_from"].(string)
+	groupUserAllowFrom, _ := opts["group_user_allow_from"].(string)
+	groupRequireMention, _ := opts["group_require_mention"].(string)
+	groupNoMention, _ := opts["group_no_mention"].(string)
+	groupThinkingMessages, _ := opts["group_thinking_messages"].(string)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 
 	// require_mention: in group chats only react when the bot is @-mentioned.
@@ -83,7 +105,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		wsURL:                 wsURL,
 		token:                 token,
+		instanceID:            instanceID,
 		allowFrom:             allowFrom,
+		privateAllowFrom:      privateAllowFrom,
+		groupAllowFrom:        groupAllowFrom,
+		groupUserAllowFrom:    groupUserAllowFrom,
+		groupRequireMention:   groupRequireMention,
+		groupNoMention:        groupNoMention,
+		groupThinkingMessages: groupThinkingMessages,
 		requireMention:        requireMention,
 		shareSessionInChannel: shareSessionInChannel,
 		httpURL:               httpURL,
@@ -187,6 +216,11 @@ func (p *Platform) readLoop(ctx context.Context) {
 		postType, _ := payload["post_type"].(string)
 		if postType == "message" {
 			p.handleMessage(payload)
+		} else if postType == "notice" {
+			noticeType, _ := payload["notice_type"].(string)
+			if noticeType == "group_upload" {
+				p.handleGroupUpload(payload)
+			}
 		}
 	}
 }
@@ -231,6 +265,11 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		return
 	}
 
+	if msgType == "group" && !p.isGroupAllowed(groupID) {
+		slog.Debug("qq: ignoring group not in group_allow_from", "group_id", groupID)
+		return
+	}
+
 	if ts, ok := payload["time"].(float64); ok && ts > 0 {
 		if core.IsOldMessage(time.Unix(int64(ts), 0)) {
 			slog.Debug("qq: ignoring old message after restart", "time", int64(ts))
@@ -244,11 +283,15 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		return
 	}
 
-	if !p.isAllowed(userID) {
+	if msgType == "private" && !p.isPrivateAllowed(userID) {
+		return
+	}
+	if msgType != "private" && !p.isGroupSenderAllowed(groupID, userID) {
 		return
 	}
 
-	if msgType == "group" && p.requireMention && !p.messageMentionsSelf(payload) {
+	isFileUpload, _ := payload["_qq_group_upload"].(bool)
+	if msgType == "group" && !isFileUpload && p.requiresMention(groupID) && !p.messageMentionsSelf(payload) {
 		slog.Debug("qq: ignoring group message without bot mention", "group_id", groupID, "user_id", userID)
 		return
 	}
@@ -272,14 +315,18 @@ func (p *Platform) handleMessage(payload map[string]any) {
 	}
 
 	var sessionKey string
+	prefix := p.instanceID
+	if prefix == "" {
+		prefix = "qq"
+	}
 	if msgType == "group" {
 		if p.shareSessionInChannel {
-			sessionKey = fmt.Sprintf("qq:g:%d", groupID)
+			sessionKey = fmt.Sprintf("%s:g:%d", prefix, groupID)
 		} else {
-			sessionKey = fmt.Sprintf("qq:%d:%d", groupID, userID)
+			sessionKey = fmt.Sprintf("%s:%d:%d", prefix, groupID, userID)
 		}
 	} else {
-		sessionKey = fmt.Sprintf("qq:%d", userID)
+		sessionKey = fmt.Sprintf("%s:%d", prefix, userID)
 	}
 
 	rctx := &replyContext{
@@ -307,9 +354,72 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		Audio:      audio,
 		ReplyCtx:   rctx,
 	}
+	if msgType == "group" && p.groupListContains(p.groupThinkingMessages, groupID) {
+		showThinking := true
+		msg.ThinkingMessages = &showThinking
+	}
 
 	slog.Debug("qq: message received", "type", msgType, "user", userID, "text_len", len(text))
 	p.handler(p, msg)
+}
+
+// handleGroupUpload converts NapCat's group_upload notice into the same internal
+// file message shape used for an inline OneBot file segment. File uploads are
+// separate events in QQ and cannot carry an @mention, so they are exempt from
+// the mention requirement after group and sender authorization succeeds.
+func (p *Platform) handleGroupUpload(payload map[string]any) {
+	msg, ok := buildGroupUploadMessage(payload)
+	if !ok {
+		return
+	}
+	slog.Info("qq: group file upload received",
+		"group_id", jsonInt64(payload, "group_id"),
+		"user_id", jsonInt64(payload, "user_id"))
+	p.handleMessage(msg)
+}
+
+func buildGroupUploadMessage(payload map[string]any) (map[string]any, bool) {
+	groupID := jsonInt64(payload, "group_id")
+	userID := jsonInt64(payload, "user_id")
+	fileInfo, ok := payload["file"].(map[string]any)
+	if !ok || groupID == 0 || userID == 0 {
+		return nil, false
+	}
+	fileID, _ := fileInfo["id"].(string)
+	name, _ := fileInfo["name"].(string)
+	if fileID == "" || name == "" {
+		return nil, false
+	}
+
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(fmt.Sprintf("%d:%d:%s", groupID, userID, fileID)))
+	messageID := int64(h.Sum32() & 0x7fffffff)
+	messageTime, _ := payload["time"].(float64)
+	if messageTime == 0 {
+		messageTime = float64(time.Now().Unix())
+	}
+
+	return map[string]any{
+		"post_type":        "message",
+		"message_type":     "group",
+		"group_id":         float64(groupID),
+		"user_id":          float64(userID),
+		"message_id":       float64(messageID),
+		"time":             messageTime,
+		"sender":           map[string]any{"nickname": strconv.FormatInt(userID, 10)},
+		"raw_message":      "[群文件] " + name,
+		"_qq_group_upload": true,
+		"message": []any{
+			map[string]any{
+				"type": "file",
+				"data": map[string]any{
+					"file":    name,
+					"file_id": fileID,
+					"name":    name,
+				},
+			},
+		},
+	}, true
 }
 
 func (p *Platform) parseMessage(payload map[string]any, msgType string, groupID int64) (string, []core.ImageAttachment, []core.FileAttachment, *core.AudioAttachment) {
@@ -336,6 +446,12 @@ func (p *Platform) parseMessage(payload map[string]any, msgType string, groupID 
 			case "text":
 				if text, ok := data["text"].(string); ok {
 					textParts = append(textParts, text)
+				}
+			case "reply":
+				if quoted := p.quotedMessageText(data); quoted != "" {
+					// Keep quoted content visually separate from the sender's
+					// current instruction so the agent can distinguish them.
+					textParts = append(textParts, quoted+"\n\n")
 				}
 			case "image":
 				if url, ok := data["url"].(string); ok && url != "" {
@@ -408,8 +524,10 @@ func (p *Platform) parseMessage(payload map[string]any, msgType string, groupID 
 						groupStr := strconv.FormatInt(groupID, 10)
 						slog.Info("qq: [step2] trying get_group_file_url", "file_id", fileID, "group", groupStr)
 						result, err := p.callHTTPAPI("get_group_file_url", map[string]any{
-							"file_id": fileID,
-							"group":   groupStr,
+							"file_id":  fileID,
+							"group_id": groupStr,
+							// Older NapCat builds used "group"; keep it for compatibility.
+							"group": groupStr,
 						})
 						if err == nil {
 							freshURL, _ = result["url"].(string)
@@ -492,6 +610,104 @@ func (p *Platform) parseMessage(payload map[string]any, msgType string, groupID 
 	}
 
 	return strings.TrimSpace(strings.Join(textParts, "")), images, files, audio
+}
+
+func (p *Platform) quotedMessageText(replyData map[string]any) string {
+	id := oneBotIDString(replyData["id"])
+	if id == "" {
+		id = oneBotIDString(replyData["seq"])
+	}
+	if id == "" || p.httpURL == "" {
+		return "[引用消息：无法读取]"
+	}
+	result, err := p.callHTTPAPI("get_msg", map[string]any{"message_id": id})
+	if err != nil {
+		slog.Warn("qq: get_msg for quoted message failed", "message_id", id, "error", err)
+		return "[引用消息：无法读取]"
+	}
+	return formatQuotedOneBotMessage(result)
+}
+
+func oneBotIDString(v any) string {
+	switch id := v.(type) {
+	case string:
+		return strings.TrimSpace(id)
+	case float64:
+		return strconv.FormatInt(int64(id), 10)
+	case json.Number:
+		return id.String()
+	default:
+		return ""
+	}
+}
+
+func formatQuotedOneBotMessage(result map[string]any) string {
+	senderName := ""
+	if sender, ok := result["sender"].(map[string]any); ok {
+		senderName, _ = sender["card"].(string)
+		if senderName == "" {
+			senderName, _ = sender["nickname"].(string)
+		}
+		if senderName == "" {
+			senderName = oneBotIDString(sender["user_id"])
+		}
+	}
+	if senderName == "" {
+		senderName = oneBotIDString(result["user_id"])
+	}
+
+	parts := make([]string, 0, 6)
+	switch message := result["message"].(type) {
+	case []any:
+		for _, rawSeg := range message {
+			seg, ok := rawSeg.(map[string]any)
+			if !ok {
+				continue
+			}
+			segType, _ := seg["type"].(string)
+			data, _ := seg["data"].(map[string]any)
+			switch segType {
+			case "text":
+				if text, ok := data["text"].(string); ok {
+					parts = append(parts, text)
+				}
+			case "at":
+				name, _ := data["name"].(string)
+				if name == "" {
+					name = oneBotIDString(data["qq"])
+				}
+				if name != "" {
+					parts = append(parts, "@"+name)
+				}
+			case "image":
+				parts = append(parts, "[图片]")
+			case "file":
+				name, _ := data["name"].(string)
+				if name == "" {
+					name, _ = data["file"].(string)
+				}
+				parts = append(parts, "[文件 "+name+"]")
+			case "record":
+				parts = append(parts, "[语音]")
+			case "video":
+				parts = append(parts, "[视频]")
+			case "face":
+				parts = append(parts, "[表情]")
+			}
+		}
+	case string:
+		parts = append(parts, message)
+	}
+
+	content := strings.TrimSpace(strings.Join(parts, ""))
+	if content == "" {
+		content, _ = result["raw_message"].(string)
+		content = strings.TrimSpace(stripCQCodes(content))
+	}
+	if content == "" {
+		content = "[空消息]"
+	}
+	return fmt.Sprintf("[引用消息｜%s]\n%s", senderName, content)
 }
 
 // Reply sends a message as a reply to an incoming message.
@@ -733,8 +949,12 @@ type replyContext struct {
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	// qq:{userID}, qq:{groupID}:{userID} or qq:g:{groupID}
+	prefix := p.instanceID
+	if prefix == "" {
+		prefix = "qq"
+	}
 	parts := strings.SplitN(sessionKey, ":", 3)
-	if len(parts) < 2 || parts[0] != "qq" {
+	if len(parts) < 2 || parts[0] != prefix {
 		return nil, fmt.Errorf("qq: invalid session key %q", sessionKey)
 	}
 	if len(parts) == 3 {
@@ -757,6 +977,70 @@ func (p *Platform) isAllowed(userID int64) bool {
 	uid := strconv.FormatInt(userID, 10)
 	for _, allowed := range strings.Split(p.allowFrom, ",") {
 		if strings.TrimSpace(allowed) == uid {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Platform) isGroupAllowed(groupID int64) bool {
+	allowedGroups := strings.TrimSpace(p.groupAllowFrom)
+	if allowedGroups == "" || allowedGroups == "*" {
+		return true
+	}
+	return p.groupListContains(allowedGroups, groupID)
+}
+
+func (p *Platform) requiresMention(groupID int64) bool {
+	if p.groupListContains(p.groupRequireMention, groupID) {
+		return true
+	}
+	if p.groupListContains(p.groupNoMention, groupID) {
+		return false
+	}
+	return p.requireMention
+}
+
+func (p *Platform) groupListContains(list string, groupID int64) bool {
+	gid := strconv.FormatInt(groupID, 10)
+	for _, item := range strings.Split(strings.TrimSpace(list), ",") {
+		item = strings.TrimSpace(item)
+		if item == "*" || item == gid {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Platform) isGroupSenderAllowed(groupID, userID int64) bool {
+	rules := strings.TrimSpace(p.groupUserAllowFrom)
+	if rules != "" {
+		gid := strconv.FormatInt(groupID, 10)
+		uid := strconv.FormatInt(userID, 10)
+		for _, rule := range strings.Split(rules, ";") {
+			parts := strings.SplitN(rule, "=", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) != gid {
+				continue
+			}
+			for _, allowed := range strings.Split(parts[1], ",") {
+				allowed = strings.TrimSpace(allowed)
+				if allowed == "*" || allowed == uid {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return p.isAllowed(userID)
+}
+
+func (p *Platform) isPrivateAllowed(userID int64) bool {
+	if strings.TrimSpace(p.privateAllowFrom) == "" {
+		return p.isAllowed(userID)
+	}
+	uid := strconv.FormatInt(userID, 10)
+	for _, allowed := range strings.Split(p.privateAllowFrom, ",") {
+		if strings.TrimSpace(allowed) == uid || strings.TrimSpace(allowed) == "*" {
 			return true
 		}
 	}
